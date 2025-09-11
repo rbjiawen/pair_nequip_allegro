@@ -23,6 +23,10 @@ PairStyle(allegro/kk,PairAllegroKokkos<false>)
 #include "pair_nequip_allegro.h"
 #include <pair_kokkos.h>
 
+#ifndef ATOM_VIRIAL_MASK
+#define ATOM_VIRIAL_MASK 0x00040000   // 
+#endif
+
 
 namespace LAMMPS_NS {
 
@@ -51,6 +55,8 @@ class PairAllegroKokkos : public PairNequIPAllegro<nequip_mode> {
 
   typename AT::t_efloat_1d d_eatom;
   typename AT::t_virial_array d_vatom;
+  //typename AT::t_virial_array d_avatom;  // atom virial array（device end）
+
  protected:
   typedef Kokkos::DualView<int***,DeviceType> tdual_int_3d;
   typedef typename tdual_int_3d::t_dev_const_randomread t_int_3d_randomread;
@@ -63,6 +69,7 @@ class PairAllegroKokkos : public PairNequIPAllegro<nequip_mode> {
 
   DAT::tdual_efloat_1d k_eatom;
   DAT::tdual_virial_array k_vatom;
+  // DAT::tdual_virial_array k_avatom;      // atom virial dual view
 
   using inputtype = typename super::inputtype;
   using outputtype = typename super::outputtype;
@@ -86,7 +93,9 @@ class PairAllegroKokkos : public PairNequIPAllegro<nequip_mode> {
 
   View2D d_cutoff_matrix;
 
-
+  // double **avatom;                       // atom virial array（host end）
+  // int maxavatom;                         // maxavatom
+  //int cvflag_atom;                       //   centroid virial flag
 
   typename AT::t_neighbors_2d d_neighbors;
   typename AT::t_int_1d_randomread d_ilist;

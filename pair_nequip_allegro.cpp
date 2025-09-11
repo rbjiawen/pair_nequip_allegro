@@ -67,6 +67,7 @@ template <bool nequip_mode> PairNequIPAllegro<nequip_mode>::PairNequIPAllegro(LA
 {
   restartinfo = 0;
   manybody_flag = 1;
+  centroidstressflag = CENTROID_AVAIL;  // Support centroid/stress/atom
 
   if (comm->me == 0)
     std::cout << "NequIP/Allegro is using input precision " << typeid(inputtype).name()
@@ -244,7 +245,7 @@ template <bool nequip_mode> void PairNequIPAllegro<nequip_mode>::coeff(int narg,
       std::vector<std::string> additional_items = {"cell", "edge_cell_shift"};
       model_input_order.insert(model_input_order.end(), additional_items.begin(), additional_items.end());
     }
-    model_output_order = {"atomic_energy", "forces", "virial"};
+    model_output_order = {"atomic_energy", "forces", "virial", "atom_virial"};
 #endif
   }
 
@@ -391,8 +392,26 @@ template <bool nequip_mode> void PairNequIPAllegro<nequip_mode>::compute(int efl
     virial[4] = v[0][0][2];
     virial[5] = v[0][1][2];
   }
-  if (vflag_atom) { error->all(FLERR, "Pair styles nequip and allegro do not support per-atom virial"); }
+  if (cvflag_atom) {
+    torch::Tensor atomic_virial_tensor = output.at("atom_virial").cpu();           // shape ~ [N,3,3]
+    auto atomic_virial = atomic_virial_tensor.accessor<outputtype, 3>();
+    int Nout = nequip_mode ? inum : ntotal;                      // NequIP: host; Allegro: host+ghost
 
+    for (int ii = 0; ii < Nout; ++ii) {
+      int i = ilist[ii];                    //
+      // LAMMPS's cvatom 9 order：xx yy zz xy xz yz yx zx zy  but  the output of ParaStressForceOutput is ?
+      cvatom[i][0] += -1.0 * atomic_virial[i][0][0]; // xx
+      cvatom[i][1] += -1.0 * atomic_virial[i][1][1]; // yy 
+      cvatom[i][2] += -1.0 * atomic_virial[i][2][2]; // zz
+      cvatom[i][3] += -1.0 * atomic_virial[i][0][1]; // xy
+      cvatom[i][4] += -1.0 * atomic_virial[i][0][2]; // xz
+      cvatom[i][5] += -1.0 * atomic_virial[i][1][2]; // yz
+      cvatom[i][6] += -1.0 * atomic_virial[i][1][0]; // yx
+      cvatom[i][7] += -1.0 * atomic_virial[i][2][0]; // zx
+      cvatom[i][8] += -1.0 * atomic_virial[i][2][1]; // zy
+     }
+  }
+  
   if (debug_mode && 2<1) {
     std::cout << "ALLEGRO CUSTOM OUTPUT" << std::endl;
     for (const auto &elem : output) {

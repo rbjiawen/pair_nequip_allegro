@@ -58,12 +58,13 @@ template<bool nequip_mode>
 PairAllegroKokkos<nequip_mode>::PairAllegroKokkos(LAMMPS *lmp) : PairNequIPAllegro<nequip_mode>(lmp)
 {
   this->respa_enable = 0;
+  //this->centroidstressflag = CENTROID_AVAIL;  // support centroid/stress/atom
 
 
   this->atomKK = (AtomKokkos *) this->atom;
   this->execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
-  this->datamask_read = X_MASK | F_MASK | TAG_MASK | TYPE_MASK | ENERGY_MASK | VIRIAL_MASK;
-  this->datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
+  this->datamask_read = X_MASK | F_MASK | TAG_MASK | TYPE_MASK | ENERGY_MASK | VIRIAL_MASK | ATOM_VIRIAL_MASK;
+  this->datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK | ATOM_VIRIAL_MASK;
 }
 
 /* ----------------------------------------------------------------------
@@ -89,9 +90,10 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
   eflag = eflag_in;
   vflag = vflag_in;
 
+  // cvflag_atom = vflag & VIRIAL_CENTROID;
   if (neighflag == FULL) this->no_virial_fdotr_compute = 1;
 
-  this->ev_init(eflag,vflag,0);
+  this->ev_init(eflag,vflag,1);   // Set flag, and allocate memory
 
   // reallocate per-atom arrays if necessary
 
@@ -107,8 +109,11 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
   }
 
   this->atomKK->sync(this->execution_space,this->datamask_read);
-  if (eflag || vflag) this->atomKK->modified(this->execution_space,this->datamask_modify);
-  else this->atomKK->modified(this->execution_space,F_MASK);
+  if (eflag || vflag || this->cvflag_atom) {
+    this->atomKK->modified(this->execution_space,this->datamask_modify);
+  } else {
+    this->atomKK->modified(this->execution_space,F_MASK);
+  } 
 
   x = this->atomKK->k_x.template view<DeviceType>();
   f = this->atomKK->k_f.template view<DeviceType>();
@@ -337,8 +342,33 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
     this->virial[4] = v[0][0][2];
     this->virial[5] = v[0][1][2];
   }
-  if(this->vflag_atom) {
-    this->error->all(FLERR,"Pair style Allegro does not support per-atom virial");
+
+  if (this->cvflag_atom) {
+    torch::Tensor atomic_virial_tensor = output.at("atom_virial").cpu();
+    auto atomic_virial = atomic_virial_tensor.accessor<outputtype, 3>();
+
+    Kokkos::parallel_for("Allegro: store cvatom CPU SIMD",
+        Kokkos::TeamPolicy<LMPHostType>(ignum, Kokkos::AUTO()),
+        KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<LMPHostType>::member_type &team_member){
+            const int i = team_member.league_rank();
+
+            // Using TeamVectorRange
+            Kokkos::parallel_for(Kokkos::TeamVectorRange(team_member, 9), [&] (const int idx){
+                switch(idx){
+                    case 0: this->cvatom[i][0] += -atomic_virial[i][0][0]; break; // -xx
+                    case 1: this->cvatom[i][1] += -atomic_virial[i][1][1]; break; // -yy
+                    case 2: this->cvatom[i][2] += -atomic_virial[i][2][2]; break; // -zz
+                    case 3: this->cvatom[i][3] += -atomic_virial[i][0][1]; break; // -xy
+                    case 4: this->cvatom[i][4] += -atomic_virial[i][0][2]; break; // -xz
+                    case 5: this->cvatom[i][5] += -atomic_virial[i][1][2]; break; // -yz
+                    case 6: this->cvatom[i][6] += -atomic_virial[i][1][0]; break; // -yx
+                    case 7: this->cvatom[i][7] += -atomic_virial[i][2][0]; break; // -zx
+                    case 8: this->cvatom[i][8] += -atomic_virial[i][2][1]; break; // -zy
+                }
+            });
+        });
+
+    Kokkos::fence();
   }
 
   if (this->vflag_fdotr) pair_virial_fdotr_compute(this);
