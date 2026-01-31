@@ -23,10 +23,6 @@ PairStyle(allegro/kk,PairAllegroKokkos<false>)
 #include "pair_nequip_allegro.h"
 #include <pair_kokkos.h>
 
-#ifndef ATOM_VIRIAL_MASK
-#define ATOM_VIRIAL_MASK 0x00040000   // 
-#endif
-
 
 namespace LAMMPS_NS {
 
@@ -48,14 +44,8 @@ class PairAllegroKokkos : public PairNequIPAllegro<nequip_mode> {
   virtual void coeff(int, char **);
   virtual void init_style();
 
-  KOKKOS_INLINE_FUNCTION
-  void v_tally(E_FLOAT (&v)[6], const int &i, const int &j,
-      const F_FLOAT &fx, const F_FLOAT &fy, const F_FLOAT &fz, const F_FLOAT &delx,
-                  const F_FLOAT &dely, const F_FLOAT &delz) const;
-
   typename AT::t_efloat_1d d_eatom;
   typename AT::t_virial_array d_vatom;
-  //typename AT::t_virial_array d_avatom;  // atom virial array（device end）
 
  protected:
   typedef Kokkos::DualView<int***,DeviceType> tdual_int_3d;
@@ -69,7 +59,6 @@ class PairAllegroKokkos : public PairNequIPAllegro<nequip_mode> {
 
   DAT::tdual_efloat_1d k_eatom;
   DAT::tdual_virial_array k_vatom;
-  // DAT::tdual_virial_array k_avatom;      // atom virial dual view
 
   using inputtype = typename super::inputtype;
   using outputtype = typename super::outputtype;
@@ -93,14 +82,9 @@ class PairAllegroKokkos : public PairNequIPAllegro<nequip_mode> {
 
   View2D d_cutoff_matrix;
 
-  // double **avatom;                       // atom virial array（host end）
-  // int maxavatom;                         // maxavatom
-  //int cvflag_atom;                       //   centroid virial flag
-
   typename AT::t_neighbors_2d d_neighbors;
   typename AT::t_int_1d_randomread d_ilist;
   typename AT::t_int_1d_randomread d_numneigh;
-  //NeighListKokkos<DeviceType> k_list;
 
   int neighflag,newton_pair;
   int nlocal,nall,eflag,vflag;
@@ -108,6 +92,8 @@ class PairAllegroKokkos : public PairNequIPAllegro<nequip_mode> {
   Kokkos::View<int**,DeviceType> d_neighbors_short;
   Kokkos::View<int*,DeviceType> d_numneigh_short, d_cumsum_numneigh_short;
 
+  // Track actual allocated size of cvatom (maxcvatom can be modified by ev_init)
+  int cvatom_allocated_size;
 
   friend void pair_virial_fdotr_compute<PairAllegroKokkos>(PairAllegroKokkos*);
 };

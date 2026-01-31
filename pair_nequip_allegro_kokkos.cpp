@@ -36,6 +36,7 @@
 
 #ifdef KOKKOS_ENABLE_CUDA
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAStream.h>
 #endif
 
 using namespace LAMMPS_NS;
@@ -58,13 +59,20 @@ template<bool nequip_mode>
 PairAllegroKokkos<nequip_mode>::PairAllegroKokkos(LAMMPS *lmp) : PairNequIPAllegro<nequip_mode>(lmp)
 {
   this->respa_enable = 0;
-  //this->centroidstressflag = CENTROID_AVAIL;  // support centroid/stress/atom
-
 
   this->atomKK = (AtomKokkos *) this->atom;
   this->execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
-  this->datamask_read = X_MASK | F_MASK | TAG_MASK | TYPE_MASK | ENERGY_MASK | VIRIAL_MASK | ATOM_VIRIAL_MASK;
-  this->datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK | ATOM_VIRIAL_MASK;
+  this->datamask_read = X_MASK | F_MASK | TAG_MASK | TYPE_MASK | ENERGY_MASK | VIRIAL_MASK;
+  this->datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
+
+  // Initialize cvatom tracking variable
+  cvatom_allocated_size = 0;
+
+  // IMPORTANT: Parent class sets centroidstressflag = CENTROID_AVAIL in its constructor,
+  // but cvatom is not yet allocated. We temporarily set it to CENTROID_SAME (the default)
+  // to prevent LAMMPS from accessing cvatom before init_style() is called.
+  // We will set it back to CENTROID_AVAIL in init_style() after allocating cvatom.
+  this->centroidstressflag = CENTROID_SAME;
 }
 
 /* ----------------------------------------------------------------------
@@ -77,8 +85,6 @@ PairAllegroKokkos<nequip_mode>::~PairAllegroKokkos()
   if (!this->copymode) {
     this->memoryKK->destroy_kokkos(k_eatom,this->eatom);
     this->memoryKK->destroy_kokkos(k_vatom,this->vatom);
-    this->eatom = NULL;
-    this->vatom = NULL;
   }
 }
 
@@ -90,13 +96,13 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
   eflag = eflag_in;
   vflag = vflag_in;
 
-  // cvflag_atom = vflag & VIRIAL_CENTROID;
   if (neighflag == FULL) this->no_virial_fdotr_compute = 1;
 
-  this->ev_init(eflag,vflag,1);   // Set flag, and allocate memory
+  // ev_init with alloc=0: sets flags and maxeatom/maxvatom, but does NOT allocate
+  this->ev_init(eflag,vflag,0);
 
-  // reallocate per-atom arrays if necessary
-
+  // reallocate per-atom arrays with Kokkos memory
+  // Follow the pattern from pair_lj_cut_kokkos.cpp
   if (this->eflag_atom) {
     this->memoryKK->destroy_kokkos(k_eatom,this->eatom);
     this->memoryKK->create_kokkos(k_eatom,this->eatom,this->maxeatom,"pair:eatom");
@@ -108,12 +114,47 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
     d_vatom = k_vatom.view<DeviceType>();
   }
 
+  // Allocate cvatom for centroid virial if needed (host-side allocation)
+  //
+  // IMPORTANT: ev_init with alloc=0 updates maxcvatom but does NOT allocate cvatom!
+  // So maxcvatom may be larger than the actual allocated size.
+  // We use cvatom_allocated_size to track the real allocation size.
+  //
+  // Since we set centroidstressflag = CENTROID_AVAIL, LAMMPS's
+  // compute_centroid_stress_atom may access cvatom at any time.
+  if (this->centroidstressflag == CENTROID_AVAIL) {
+    // Check if we need to (re)allocate cvatom using our tracked allocation size
+    if (this->cvatom == nullptr || this->atom->nmax > this->cvatom_allocated_size) {
+      int new_size = this->atom->nmax;
+      this->memory->destroy(this->cvatom);
+      this->memory->create(this->cvatom, new_size, 9, "pair:cvatom");
+      this->cvatom_allocated_size = new_size;
+      this->maxcvatom = new_size;  // Also update maxcvatom for consistency
+
+      if (this->cvatom == nullptr) {
+        this->error->all(FLERR, "Failed to allocate cvatom in compute");
+      }
+    }
+    // Zero out cvatom - need to include ghost atoms for newton on
+    // Do this every step to ensure stale data is cleared
+    if (this->cvflag_atom) {
+      int n = this->atom->nlocal;
+      if (this->force->newton) n += this->atom->nghost;
+      // Make sure we don't exceed allocation
+      if (n > this->cvatom_allocated_size) {
+        this->error->all(FLERR, "cvatom size mismatch in compute");
+      }
+      for (int i = 0; i < n; i++) {
+        for (int j = 0; j < 9; j++) {
+          this->cvatom[i][j] = 0.0;
+        }
+      }
+    }
+  }
+
   this->atomKK->sync(this->execution_space,this->datamask_read);
-  if (eflag || vflag || this->cvflag_atom) {
-    this->atomKK->modified(this->execution_space,this->datamask_modify);
-  } else {
-    this->atomKK->modified(this->execution_space,F_MASK);
-  } 
+  if (eflag || vflag) this->atomKK->modified(this->execution_space,this->datamask_modify);
+  else this->atomKK->modified(this->execution_space,F_MASK);
 
   x = this->atomKK->k_x.template view<DeviceType>();
   f = this->atomKK->k_f.template view<DeviceType>();
@@ -149,7 +190,6 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
   if(d_neighbors_short.extent(0) < inum || d_neighbors_short.extent(1) < max_neighs){
     d_neighbors_short = decltype(d_neighbors_short)();
     d_neighbors_short = Kokkos::View<int**,DeviceType>(Kokkos::ViewAllocateWithoutInitializing("FLARE::neighbors_short") ,inum,max_neighs);
-    //c10::cuda::CUDACachingAllocator::emptyCache();
   }
 
   // compute short neighbor list
@@ -182,9 +222,7 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
         j &= NEIGHMASK;
 
         const int sj = d_type[j] - 1;
-        const double ijcut = d_cutoff_matrix(si, sj); //TODO
-
-        //printf("i=%3d j=%3d ti=%d tj=%d cut=%.2f\n", i, j, d_type[i], d_type[j], ijcut);
+        const double ijcut = d_cutoff_matrix(si, sj);
 
         const X_FLOAT delx = xtmp - x(j,0);
         const X_FLOAT dely = ytmp - x(j,1);
@@ -209,16 +247,6 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
   Kokkos::View<int*, Kokkos::HostSpace> nedges_view("Allegro: nedges",1);
   Kokkos::deep_copy(nedges_view, Kokkos::subview(d_cumsum_numneigh_short, Kokkos::make_pair(inum-1, inum)));
   nedges = nedges_view(0);
-
-  //auto nn = Kokkos::create_mirror_view(d_numneigh_short);
-  //Kokkos::deep_copy(nn, d_numneigh_short);
-  //auto cs = Kokkos::create_mirror_view(d_cumsum_numneigh_short);
-  //Kokkos::deep_copy(cs, d_cumsum_numneigh_short);
-  //printf("INUM=%d, GNUM=%d, IGNUM=%d\n", inum, list->gnum, ignum);
-  //printf("NEDGES: %d\nnumneigh_short cumsum\n",nedges);
-  //for(int i = 0; i < inum; i++){
-  //  printf("%d %d\n", nn(i), cs(i));
-  //}
 
   double padding_factor = 1.05;
 
@@ -268,43 +296,38 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
       d_edges(1, i) = max_atoms-1;
   });
 
+  // Ensure all Kokkos operations are complete before PyTorch reads the data
+  Kokkos::fence();
+
   torch::Tensor ij2type_tensor = torch::from_blob(d_ij2type.data(), {max_atoms}, torch::TensorOptions().dtype(torch::kInt64).device(this->device));
   torch::Tensor edges_tensor = torch::from_blob(d_edges.data(), {2,max_edges}, {(long) d_edges.extent(1),1}, torch::TensorOptions().dtype(torch::kInt64).device(this->device));
   torch::Tensor pos_tensor = torch::from_blob(d_xfloat.data(), {max_atoms,3}, {3,1}, torch::TensorOptions().device(this->device).dtype(this->inputtorchtype));
 
-  if (this->debug_mode) {
-    printf("Allegro edges: i j rij\n");
-    for (long i = 0; i < nedges; i++) {
-      printf(
-        "%ld %ld %.10g\n",
-        edges_tensor.index({0, i}).item<long>(),
-        edges_tensor.index({1, i}).item<long>(),
-        (pos_tensor[edges_tensor.index({0, i}).item<long>()] - pos_tensor[edges_tensor.index({1, i}).item<long>()]).square().sum().sqrt().item<inputtype>()
-      );
-    }
-    printf("end Allegro edges\n");
-  }
+  // Debug edge output disabled - too verbose
+  // if (this->debug_mode) { ... }
 
   c10::Dict<std::string, torch::Tensor> input;
   input.insert("pos", pos_tensor);
   input.insert("edge_index", edges_tensor);
   input.insert("atom_types", ij2type_tensor);
-  //std::cout << "NequIP model input:\n";
-  //std::cout << "pos:\n" << pos_tensor.cpu() << "\n";
-  //std::cout << "edge_index:\n" << edges_tensor.cpu() << "\n";
-  //std::cout << "atom_types:\n" << ij2type_tensor.cpu() << "\n";
 
   auto output = this->call(input);
   torch::Tensor forces_tensor = output.at("forces");
   torch::Tensor atomic_energy_tensor = output.at("atomic_energy");
 
+  // Synchronize PyTorch CUDA stream before Kokkos accesses the tensor data
+#ifdef KOKKOS_ENABLE_CUDA
+  if (this->device.is_cuda()) {
+    c10::cuda::getCurrentCUDAStream(this->device.index()).synchronize();
+  }
+#endif
+  Kokkos::fence();
+
   UnmanagedFloatView1D d_atomic_energy(atomic_energy_tensor.data_ptr<outputtype>(), inum);
   UnmanagedFloatView2D d_forces(forces_tensor.data_ptr<outputtype>(), ignum, 3);
 
-  //std::cout << "NequIP model output:\n";
-  //std::cout << "forces:\n" << forces_tensor.cpu() << "\n";
-  //std::cout << "atomic_energy:\n" << atomic_energy_tensor.cpu() << "\n";
-
+  // Store forces and compute energy
+  // Use the same pattern as standard LAMMPS Kokkos pair styles
   this->eng_vdwl = 0.0;
   auto eflag_atom = this->eflag_atom;
   Kokkos::parallel_reduce("Allegro: store forces",
@@ -323,52 +346,86 @@ void PairAllegroKokkos<nequip_mode>::compute(int eflag_in, int vflag_in)
       this->eng_vdwl
       );
 
-  if (eflag_atom) {
-    // if (need_dup)
-    //   Kokkos::Experimental::contribute(d_eatom, dup_eatom);
+  // Sync eatom from device to host
+  if (this->eflag_atom) {
     k_eatom.template modify<DeviceType>();
     k_eatom.template sync<LMPHostType>();
   }
 
-  if(vflag){
+  // Handle global virial - check if model outputs virial
+  if(vflag && output.contains("virial")){
     torch::Tensor v_tensor = output.at("virial").cpu();
-    auto v = v_tensor.accessor<outputtype, 3>();
-    // Convert from 3x3 symmetric tensor format, which NequIP outputs, to the flattened form LAMMPS expects
-    // First [0] index on v is batch
-    this->virial[0] = v[0][0][0];
-    this->virial[1] = v[0][1][1];
-    this->virial[2] = v[0][2][2];
-    this->virial[3] = v[0][0][1];
-    this->virial[4] = v[0][0][2];
-    this->virial[5] = v[0][1][2];
+    if (v_tensor.numel() > 0) {
+      auto v = v_tensor.accessor<outputtype, 3>();
+      // Convert from 3x3 symmetric tensor format to LAMMPS flattened form
+      this->virial[0] = v[0][0][0];
+      this->virial[1] = v[0][1][1];
+      this->virial[2] = v[0][2][2];
+      this->virial[3] = v[0][0][1];
+      this->virial[4] = v[0][0][2];
+      this->virial[5] = v[0][1][2];
+    }
   }
 
+  // Handle per-atom centroid virial (cvflag_atom) for compute centroid/stress/atom
   if (this->cvflag_atom) {
+    if (!output.contains("atom_virial")) {
+      this->error->all(FLERR,"Pair style allegro/kk: model does not output 'atom_virial', cannot compute centroid/stress/atom");
+    }
+
+    // Ensure all GPU operations complete before accessing CPU tensors
+    Kokkos::fence();
+
     torch::Tensor atomic_virial_tensor = output.at("atom_virial").cpu();
+    if (atomic_virial_tensor.numel() == 0) {
+      this->error->all(FLERR,"Pair style allegro/kk: 'atom_virial' tensor is empty");
+    }
+
+    // Get tensor dimensions
+    long virial_natoms = atomic_virial_tensor.size(0);
+
+    // Safety check: ensure cvatom is allocated
+    if (this->cvatom == nullptr) {
+      this->error->all(FLERR,"Pair style allegro/kk: cvatom is NULL but cvflag_atom is set");
+    }
+
+    // The model outputs virial for all atoms it received (max_atoms), but we only
+    // need local + ghost atoms (ignum). The tensor might be padded with fake atoms.
+    // We iterate over ignum atoms (real atoms), which should all be within the tensor bounds.
     auto atomic_virial = atomic_virial_tensor.accessor<outputtype, 3>();
 
-    Kokkos::parallel_for("Allegro: store cvatom CPU SIMD",
-        Kokkos::TeamPolicy<LMPHostType>(ignum, Kokkos::AUTO()),
-        KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<LMPHostType>::member_type &team_member){
-            const int i = team_member.league_rank();
+    // Sanity check: ensure we don't access beyond tensor bounds
+    long natoms_to_process = ignum;
+    if (virial_natoms < ignum) {
+      natoms_to_process = virial_natoms;
+    }
 
-            // Using TeamVectorRange
-            Kokkos::parallel_for(Kokkos::TeamVectorRange(team_member, 9), [&] (const int idx){
-                switch(idx){
-                    case 0: this->cvatom[i][0] += -atomic_virial[i][0][0]; break; // -xx
-                    case 1: this->cvatom[i][1] += -atomic_virial[i][1][1]; break; // -yy
-                    case 2: this->cvatom[i][2] += -atomic_virial[i][2][2]; break; // -zz
-                    case 3: this->cvatom[i][3] += -atomic_virial[i][0][1]; break; // -xy
-                    case 4: this->cvatom[i][4] += -atomic_virial[i][0][2]; break; // -xz
-                    case 5: this->cvatom[i][5] += -atomic_virial[i][1][2]; break; // -yz
-                    case 6: this->cvatom[i][6] += -atomic_virial[i][1][0]; break; // -yx
-                    case 7: this->cvatom[i][7] += -atomic_virial[i][2][0]; break; // -zx
-                    case 8: this->cvatom[i][8] += -atomic_virial[i][2][1]; break; // -zy
-                }
-            });
-        });
+    // Sanity check: ensure we don't write beyond cvatom bounds (use actual allocated size!)
+    if (natoms_to_process > this->cvatom_allocated_size) {
+      natoms_to_process = this->cvatom_allocated_size;
+    }
 
-    Kokkos::fence();
+    // cvatom is a host array - iterate directly over atoms using atom index i
+    // The model outputs are indexed by atom order (0 to ignum-1), same as forces
+    // Do NOT use ilist mapping - ilist only has inum entries, not ignum
+    for (long i = 0; i < natoms_to_process; ++i) {
+      // LAMMPS cvatom 9-component order: xx yy zz xy xz yz yx zx zy
+      this->cvatom[i][0] += -atomic_virial[i][0][0];
+      this->cvatom[i][1] += -atomic_virial[i][1][1];
+      this->cvatom[i][2] += -atomic_virial[i][2][2];
+      this->cvatom[i][3] += -atomic_virial[i][0][1];
+      this->cvatom[i][4] += -atomic_virial[i][0][2];
+      this->cvatom[i][5] += -atomic_virial[i][1][2];
+      this->cvatom[i][6] += -atomic_virial[i][1][0];
+      this->cvatom[i][7] += -atomic_virial[i][2][0];
+      this->cvatom[i][8] += -atomic_virial[i][2][1];
+    }
+  }
+
+  // Standard per-atom virial (vflag_atom) is not supported
+  // Use compute centroid/stress/atom instead
+  if(this->vflag_atom) {
+    this->error->all(FLERR,"Pair style allegro/kk does not support standard per-atom virial, use compute centroid/stress/atom instead");
   }
 
   if (this->vflag_fdotr) pair_virial_fdotr_compute(this);
@@ -409,10 +466,10 @@ void PairAllegroKokkos<nequip_mode>::coeff(int narg, char **arg)
   for(int i = 0; i < ntypes; i++){
     for(int j = 0; j < ntypes; j++){
       h_cutoff_matrix(i,j) = this->cutoff_matrix[i][j];
-      if (this->comm->me==0) printf("ti=%d tj=%d cut=%.2f\n", i, j, h_cutoff_matrix(i,j));
+      //if (this->comm->me==0) printf("ti=%d tj=%d cut=%.2f\n", i, j, h_cutoff_matrix(i,j));
     }
   }
-  Kokkos::deep_copy(d_cutoff_matrix, h_cutoff_matrix); // TODO: Check
+  Kokkos::deep_copy(d_cutoff_matrix, h_cutoff_matrix);
 }
 
 /* ----------------------------------------------------------------------
@@ -422,7 +479,38 @@ void PairAllegroKokkos<nequip_mode>::coeff(int narg, char **arg)
 template<bool nequip_mode>
 void PairAllegroKokkos<nequip_mode>::init_style()
 {
+  // NOTE: We set centroidstressflag = CENTROID_SAME in constructor to prevent
+  // LAMMPS from accessing cvatom before we allocate it. Parent class init_style()
+  // may set it to CENTROID_AVAIL, so we need to handle this carefully.
+
+  // Keep centroidstressflag = CENTROID_SAME during parent init
+  this->centroidstressflag = CENTROID_SAME;
   super::init_style();
+  // Parent class may have set centroidstressflag = CENTROID_AVAIL, reset it
+  this->centroidstressflag = CENTROID_SAME;
+
+  // Now allocate cvatom BEFORE setting centroidstressflag = CENTROID_AVAIL
+  // Use our own tracking variable instead of maxcvatom (which can be modified by ev_init)
+  int new_size = this->atom->nmax;
+  this->memory->destroy(this->cvatom);
+  this->memory->create(this->cvatom, new_size, 9, "pair:cvatom");
+  this->cvatom_allocated_size = new_size;
+  this->maxcvatom = new_size;  // Also update maxcvatom for consistency
+
+  // Verify allocation succeeded
+  if (this->cvatom == nullptr) {
+    this->error->all(FLERR, "Failed to allocate cvatom in init_style");
+  }
+
+  // Zero out the allocated memory
+  for (int i = 0; i < this->cvatom_allocated_size; i++) {
+    for (int j = 0; j < 9; j++) {
+      this->cvatom[i][j] = 0.0;
+    }
+  }
+
+  // NOW it's safe to enable centroid stress support
+  this->centroidstressflag = CENTROID_AVAIL;
 
   auto request = this->neighbor->find_request(this);
   request->set_kokkos_host(std::is_same<DeviceType,LMPHostType>::value &&
@@ -440,4 +528,3 @@ void PairAllegroKokkos<nequip_mode>::init_style()
 namespace LAMMPS_NS {
 template class PairAllegroKokkos<false>;
 }
-
